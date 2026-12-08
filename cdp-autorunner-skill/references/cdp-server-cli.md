@@ -43,7 +43,7 @@ CDP Bridge daemon 已启动 (PID: 12345)
 
 ### `cdp-server stop`
 
-停止后台 daemon。
+停止后台 daemon：先请求优雅退出，等端口释放；daemon 卡死时自动强制结束进程，停不掉则以非 0 退出。未在运行时直接提示并返回 0。
 
 ```
 cdp-server stop
@@ -89,7 +89,7 @@ cdp-server version
 
 ✅ 输出示例：
 ```
-cdp-server v1.4.3
+cdp-server v1.5.0
 ```
 
 ---
@@ -102,7 +102,7 @@ cdp-server v1.4.3
 
 #### `goto <url>`
 
-导航到指定 URL。自动检测导航是否成功，失败时回退到 JS 导航。
+导航到指定 URL，等页面加载完成（`readyState=complete` 且已切到目标页）后输出标题，典型耗时 1s 左右。导航命令失败或扩展未连接时以非 0 退出；页面无标题时输出空标题。
 
 ```
 cdp-server browser goto "https://www.example.com"
@@ -115,7 +115,7 @@ TITLE: Example Domain
 
 #### `reload`
 
-刷新当前页面。
+刷新当前页面。失败时以非 0 退出。
 
 ```
 cdp-server browser reload
@@ -128,7 +128,7 @@ RELOAD: ok
 
 #### `scroll <像素>`
 
-滚动页面。正数向下，负数向上。
+滚动页面。正数向下，负数向上。失败时以非 0 退出。
 
 ```
 cdp-server browser scroll 500    # 向下滚动 500 像素
@@ -219,7 +219,7 @@ RESPONSE: https://api.example.com/data?page=1
 
 #### `click <选择器>`
 
-点击匹配 CSS 选择器的元素。
+点击匹配 CSS 选择器的元素。元素不存在或命令失败时以非 0 退出。
 
 ```
 cdp-server browser click ".btn-submit"
@@ -231,9 +231,14 @@ cdp-server browser click "#search-btn"
 CLICK: .btn-submit
 ```
 
+❌ 元素不存在时：
+```
+ERROR: 元素未找到: .btn-submit
+```
+
 #### `fill <选择器> <文本>`
 
-在输入框中填入文本。自动触发 `input` 和 `change` 事件。
+在输入框中填入文本。自动触发 `input` 和 `change` 事件。元素不存在或命令失败时以非 0 退出。
 
 ```
 cdp-server browser fill "#search" "keyword"
@@ -247,7 +252,7 @@ FILL: #search = keyword
 
 #### `hover <选择器>`
 
-鼠标悬停到元素上（触发 mouseenter / mouseover 事件）。
+鼠标悬停到元素上（触发 mouseenter / mouseover 事件）。元素不存在或命令失败时以非 0 退出。
 
 ```
 cdp-server browser hover ".menu-item"
@@ -260,7 +265,7 @@ HOVER: .menu-item
 
 #### `select <选择器> <值>`
 
-选择下拉框（`<select>`）的选项值。
+选择下拉框（`<select>`）的选项值。元素不存在或命令失败时以非 0 退出。
 
 ```
 cdp-server browser select "#sort" "price"
@@ -388,7 +393,7 @@ NEW-TAB: {targetId}
 
 #### `switch-tab <索引>`
 
-切换到指定索引的标签页（从 0 开始）。
+切换到指定索引的标签页（从 0 开始）。索引越界时报错并以非 0 退出。需扩展 v2.4.1 及以上。
 
 ```
 cdp-server browser switch-tab 0
@@ -402,7 +407,7 @@ SWITCH-TAB: ok
 
 #### `close-tab [targetId]`
 
-关闭标签页。不指定参数时关闭当前活动标签页（兼容旧行为）；指定 `targetId` 时按 targetId 精确关闭，**并发安全**——扩展端通过 `chrome.debugger.getTargets()` 反查 tabId 后关闭，不会误关其他并发单元的活动标签页。
+关闭标签页。不指定参数时关闭当前活动标签页（需扩展 v2.4.1 及以上）；指定 `targetId` 时按 targetId 精确关闭，**并发安全**——扩展端通过 `chrome.debugger.getTargets()` 反查 tabId 后关闭，不会误关其他并发单元的活动标签页。关闭失败时以非 0 退出。
 
 ```
 # 关闭当前活动标签页（旧行为）
@@ -428,11 +433,11 @@ CLOSE-TAB: ok
 
 `new-tab` 返回的 `targetId` 可被 `goto-target` / `eval-target` / `waitfor-target` 复用，从而在**多个独立标签页上并行执行**，互不干扰。这是实现多 Worker 并发的核心机制。
 
-> 原理：每个 target 操作走 `chrome.debugger.attach({targetId}) → 操作 → detach`，不同 target 之间完全独立，天然支持并发。
+> 原理：每个 target 操作走 `chrome.debugger.attach({targetId}) → 操作 → detach`，不同 target 之间完全独立、可并行；同一 target 上的操作按到达顺序排队（一个 target 同时只能挂一个调试会话）。同时进行的 attach 类操作上限 8 条，超出的排队等待，不会报错。
 
 #### `goto-target <targetId> <url>`
 
-在指定 target 上导航，并轮询等待页面标题加载完成。
+在指定 target 上导航，等页面加载完成后输出标题（判定条件与 `goto` 相同）。
 
 ```
 cdp-server browser goto-target {targetId} "https://www.example.com"
@@ -494,6 +499,38 @@ cdp-server browser close-tab "$T2"
 
 ---
 
+### 批量执行（`batch`）
+
+在一次进程、一条 WS 连接上顺序执行多条命令，省掉每条命令建连的开销。命令文件是 JSON 数组，每项 `cmd` 为命令名、`args` 为参数数组：
+
+```json
+[
+  {"cmd": "goto", "args": ["https://www.example.com"]},
+  {"cmd": "waitfor", "args": [".content", "8000"]},
+  {"cmd": "css", "args": [".item .title"]}
+]
+```
+
+```
+cdp-server browser batch steps.json
+```
+
+✅ 每条命令输出一行 JSON：
+```
+{"cmd":"goto","index":0,"ok":true,"output":"TITLE: Example Domain"}
+{"cmd":"css","index":1,"ok":true,"output":["标题一","标题二"]}
+```
+
+❌ 任一条失败即中止，后续命令不执行，退出码非 0：
+```
+{"cmd":"click","error":"元素未找到: .btn","index":1,"ok":false}
+ERROR: 第 2 条 click 失败: 元素未找到: .btn
+```
+
+`frame` 与 `batch` 本身不能出现在命令文件里；其余命令（含 `wait` / `waitfor` / `screenshot`）都可用。每条命令沿用各自超时，批处理整体不设上限。
+
+---
+
 ### iframe 操作（`frame` 子命令）
 
 在 iframe 中执行操作。自动判断同域/跨域（OOPIF）iframe，对用户透明。
@@ -504,7 +541,7 @@ cdp-server browser close-tab "$T2"
 3. `chrome.debugger.attach({targetId})` 附着到 OOPIF
 4. 发送 CDP 命令直接操作 iframe 内 DOM
 
-同域 iframe 不走 OOPIF，直接用 `contentDocument` 访问，性能更优。
+同域 iframe 不走 OOPIF，直接用 `contentDocument` 访问，性能更优。同域时表达式里的 `document` 指向 iframe 文档，`window` / `location` 仍属父页面。
 
 #### `frame <iframe选择器> eval <代码>`
 
@@ -636,7 +673,8 @@ cdp-server browser close-tab
 | `ERROR: 连接 daemon 失败` | daemon 未运行 | `cdp-server start` |
 | `ERROR: 扩展未连接` | Chrome 扩展未加载或 SW 休眠 | 检查 chrome://extensions |
 | `ERROR: 命令超时 (Xs)` | **① 扩展未连接（最常见，见下）② 页面真的慢** | **先探扩展在线，再考虑加 wait** |
-| 返回空结果 | CSS 选择器不匹配 | 确认页面 DOM 结构 |
+| `ERROR: 元素未找到: <选择器>` | `click`/`fill`/`hover`/`select` 的选择器没匹配到元素 | 先用 `count` 验命中数，再修选择器 |
+| 返回空结果 | `text`/`html`/`attr` 的选择器不匹配（这三条不报错） | 同上 |
 
 ### ⚠️ 「命令超时」的真实含义
 
@@ -661,6 +699,7 @@ cdp-server browser new-tab "about:blank"   # 秒回 = 在线；超时 = 没连�
 | 10s | `click` · `fill` · `text` · `html` · `attr` · `count` |
 | 5s | `scroll` · `hover` |
 | `timeoutMs+2s` | `waitfor` · `waitfor-target`（默认 12s） |
+| 每条各自算 | `batch`（整体无上限） |
 
 命令超时被 kill 的是 cdp-server 子进程，**扩展端不受影响** —— 页面上的操作可能还在跑，重试前先 `wait` 一下。
 

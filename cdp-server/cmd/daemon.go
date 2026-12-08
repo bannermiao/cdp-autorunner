@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -73,26 +72,57 @@ var stopCmd = &cobra.Command{
 			fmt.Println("daemon 未在运行")
 			return
 		}
-		// 先尝试 HTTP 优雅关闭
-		resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/shutdown", Port))
-		if err == nil {
+		// 先请求优雅关闭
+		if resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/shutdown", Port)); err == nil {
 			resp.Body.Close()
 		}
-		if pid <= 0 {
+		if waitPortFree(3 * time.Second) {
 			cleanPid()
-			fmt.Println("daemon 已停止")
+			printStopped(pid)
 			return
 		}
-		p, err := os.FindProcess(pid)
-		if err != nil {
+		// 端口还在响应，先让 daemon 自己退出；不行再强杀。
+		// pid 文件可能是被杀进程残留，PID 又可能已被系统回收给别的进程，
+		// 所以只在端口仍响应（确认是 daemon）时才动手。
+		if pid > 0 {
+			_ = terminate(pid)
+		}
+		if waitPortFree(2 * time.Second) {
 			cleanPid()
-			fmt.Printf("daemon 已停止 (PID: %d)\n", pid)
+			printStopped(pid)
 			return
 		}
-		p.Signal(os.Signal(syscall.SIGTERM))
-		cleanPid()
-		fmt.Printf("daemon 已停止 (PID: %d)\n", pid)
+		if pid > 0 {
+			_ = killProcess(pid)
+		}
+		if waitPortFree(2 * time.Second) {
+			cleanPid()
+			printStopped(pid)
+			return
+		}
+		fmt.Fprintf(os.Stderr, "daemon 仍在运行，停止失败（PID: %d）\n", pid)
+		os.Exit(1)
 	},
+}
+
+func printStopped(pid int) {
+	if pid > 0 {
+		fmt.Printf("daemon 已停止 (PID: %d)\n", pid)
+		return
+	}
+	fmt.Println("daemon 已停止")
+}
+
+// waitPortFree 等端口不再响应（daemon 真正退出），超时返回 false
+func waitPortFree(timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if !daemonAlive() {
+			return true
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return !daemonAlive()
 }
 
 var statusCmd = &cobra.Command{
@@ -117,7 +147,8 @@ var restartCmd = &cobra.Command{
 	Short: "重启 daemon",
 	Run: func(cmd *cobra.Command, args []string) {
 		stopCmd.Run(cmd, args)
-		time.Sleep(500 * time.Millisecond)
+		// 等旧进程把端口让出来，再起新的：固定 sleep 会在慢机器上误判「已在运行」
+		waitPortFree(3 * time.Second)
 		startCmd.Run(cmd, args)
 	},
 }

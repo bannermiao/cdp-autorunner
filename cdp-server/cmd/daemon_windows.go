@@ -26,3 +26,16 @@ func isRunning(pid int) bool {
 	syscall.CloseHandle(handle)
 	return true
 }
+
+// terminate Windows 不支持 SIGTERM，直接 TerminateProcess
+func terminate(pid int) error {
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return err
+	}
+	return p.Kill()
+}
+
+func killProcess(pid int) error {
+	return terminate(pid)
+}

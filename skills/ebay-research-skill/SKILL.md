@@ -113,7 +113,7 @@ ebay-research.js ──spawn──→ cdp-server CLI ──WS(127.0.0.1:18765)�
 
 ```bash
 cd "{skill_path}/scripts"
-VERSION="v1.4.3"                     # 与 cdp-server release 保持一致
+VERSION="v1.5.0"                     # 与 cdp-server release 保持一致
 
 case "$OSTYPE" in
   msys*|cygwin*|win32*)  ASSET="cdp-server-win-x64.exe";  BIN="cdp-server.exe" ;;
@@ -134,11 +134,11 @@ ls -la "$BIN"
 PowerShell（Windows）：
 ```powershell
 cd "{skill_path}\scripts"
-$VERSION = "v1.4.3"
+$VERSION = "v1.5.0"
 Invoke-WebRequest -Uri "https://github.com/bannermiao/cdp-autorunner/releases/download/$VERSION/cdp-server-win-x64.exe" -OutFile "cdp-server.exe"
 ```
 
-✅ 验证：`"{skill_path}/scripts/cdp-server.exe" version`（macOS/Linux 去掉 `.exe`）输出 `cdp-server v1.4.3`。
+✅ 验证：`"{skill_path}/scripts/cdp-server.exe" version`（macOS/Linux 去掉 `.exe`）输出 `cdp-server v1.5.0`。
 ❌ 失败 → 检查网络；代理机器注意 `curl` 是否走到了系统代理；也可手动从 [Releases](https://github.com/bannermiao/cdp-autorunner/releases) 下载对应资产放进 `scripts/`。
 
 ### [ ] I-1 启动 daemon
@@ -236,7 +236,7 @@ node "{skill_path}/scripts/ebay/ebay-research.js" 2026_10_22__headlight/headligh
 
 两个必须知道的限制：
 
-- **扩展端 `chrome.debugger` attach 有单例竞争**。多个 Worker 同时 `new-tab` 时，先建的那个 target 后续命令可能挂起（表现：详情页开了但程序不动）。脚本用「Worker 错峰 800ms 启动 + 建 tab 后立刻 `eval-target '1+1'` 预热验证 + 失败重建（最多 3 次）」绕开，**不要**为了快把并发拉到 4 以上。
+- **扩展端同一 target 上的操作串行执行**，同时进行的 attach 类操作上限 8 条。Worker 之间各持一个 target，互不影响；脚本保留「建 tab 后 `eval-target '1+1'` 预热验证 + 失败重建（最多 3 次）」，作为建 tab 失败时的兜底。
 - **并发要求二进制和扩展都支持多 target**。老版本没有 `*-target` 命令；`--concurrency 1`（默认串行，走活动标签页）在老版本上仍可用。
 
 串行模式（不传 `--concurrency`）直接操作**当前活动标签页**，抓取期间用户切标签页会打偏，速度也慢一半以上——除非只想跑三五个，否则用并发。
@@ -321,7 +321,7 @@ JSON / Excel 同名字段。成交相关全部来自 purchaseHistory，**按天�
 | 连接 daemon 失败 | daemon 没起 | `cdp-server start` |
 | 扩展未连接 | 扩展禁用 / Chrome 没开 / SW 休眠 | 看 `chrome://extensions` 与扩展图标 |
 | **`ERROR: 命令超时 (Xs)`** | **① 扩展没连上（最常见）② 页面真的慢** | **先 `new-tab about:blank` 探一次：秒回=在线，超时=没连上。别急着加 wait** |
-| 命令耗时突然变长（日志里 `[cdp:slow] goto 10000ms+`，平时约 1.5s） | daemon 或扩展正在掉线边缘 | 先 `status` + `new-tab about:blank` 探一遍再继续；这种状态下抓到的「0 条」不可信 |
+| 命令耗时突然变长（日志里 `[cdp:slow] goto 10000ms+`，平时 1~2s） | daemon 或扩展正在掉线边缘 | 先 `status` + `new-tab about:blank` 探一遍再继续；这种状态下抓到的「0 条」不可信 |
 | 抛错「列表页没有结果容器」 | 链路中断 / 被反爬 / 页面改版 | 按报错里的顺序排查；确认是搜索词本身没货的话，脚本会打印每个词的命中数，容器等到但卡片为 0 才是真无结果 |
 | 大量记录只有 url 没标题 | 详情被反爬（`waitfor` 返回 `TIMEOUT`） | 降并发到 1~2，隔一段再跑；脚本对每条只重试 3 次 |
 | 销量整列空白（7/30/90 全空，价格照常） | **没登录**（最常见）/ purchaseHistory 改版 | 让他登录后重跑；或在 Chrome 里手动打开 `https://www.ebay.com/bin/purchaseHistory?item=<某id>` 看表格还在不在。注意 `sold_*=0` 是「有表格但窗口内没成交」，`空白` 才是「没读到页面」 |

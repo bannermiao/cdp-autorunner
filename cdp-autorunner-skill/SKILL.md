@@ -80,7 +80,7 @@ else
 fi
 
 # 下载
-VERSION="v1.4.3"
+VERSION="v1.5.0"
 curl -L -o "$BIN.gz" "https://github.com/bannermiao/cdp-autorunner/releases/download/$VERSION/$FILE"
 
 # 解压（.exe 不需要解压）
@@ -96,7 +96,7 @@ PowerShell（Windows）下：
 
 ```powershell
 cd {skill_path}/scripts
-$VERSION = "v1.4.3"
+$VERSION = "v1.5.0"
 Invoke-WebRequest -Uri "https://github.com/bannermiao/cdp-autorunner/releases/download/$VERSION/cdp-server-win-x64.exe" -OutFile "cdp-server.exe"
 Write-Host "下载完成"
 ```
@@ -136,7 +136,7 @@ Write-Host "下载完成"
 **方式 B（国内打不开商店 —— 用 release 里的离线包）**
 
 ```bash
-VERSION="v1.4.3"
+VERSION="v1.5.0"
 curl -L -o cdp-extension.zip "https://github.com/bannermiao/cdp-autorunner/releases/download/$VERSION/cdp-extension.zip"
 unzip -o cdp-extension.zip -d <扩展存放目录>
 ```
@@ -210,6 +210,20 @@ T2=$("{skill_path}/scripts/cdp-server" browser new-tab "about:blank" | sed 's/NE
 "{skill_path}/scripts/cdp-server" browser close-tab "$T1"
 "{skill_path}/scripts/cdp-server" browser close-tab "$T2"
 ```
+
+### 批量执行
+
+一条连接跑完整个步骤列表，省掉每条命令建连开销（同等条数约 10 倍以上提速）。
+
+```bash
+# steps.json
+# [{"cmd":"goto","args":["https://example.com"]},
+#  {"cmd":"eval","args":["document.title"]},
+#  {"cmd":"click","args":["p"]}]
+"{skill_path}/scripts/cdp-server" browser batch steps.json
+```
+
+逐条输出 JSON 行（`index` / `cmd` / `ok` / `output`）；任一条失败立即中止并返回非 0，后续命令不再执行。支持上表中除 `frame`、`batch` 以外的所有命令。
 
 ### 元素查询
 
@@ -415,6 +429,7 @@ title/URL 不符合预期 → 可能没登录，或需要额外操作。
 | 10s | `click` · `fill` · `text` · `html` · `attr` · `count` |
 | 5s | `scroll` · `hover` |
 | `timeoutMs+2s` | `waitfor` · `waitfor-target`（默认 12s） |
+| 每条各自算 | `batch`（整体无上限） |
 
 别按单一数字设计重试逻辑。
 

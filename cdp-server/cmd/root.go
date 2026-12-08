@@ -34,6 +34,9 @@ func Execute() {
 }
 
 func init() {
+	// 客户端与 daemon 共用同一个端口配置
+	ws.Port = Port
+
 	// daemon 命令连接到 ws 包
 	daemonCmd.Run = func(cmd *cobra.Command, args []string) {
 		writePid()

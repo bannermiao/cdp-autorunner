@@ -5,15 +5,27 @@ const PROBE_MS = 5000;
 const KEEPALIVE_MIN = 0.4;
 
 let ws = null;
+let connecting = false;
 let attachedTab = null;
 let sharedTab = null;
+let tabPromise = null;
 
 function isConnected() { return ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING); }
 function isScriptable(t) { return t && /^https?:/.test(t.url); }
 
-function waitTabLoad(id) {
+function waitTabLoad(id, timeoutMs) {
   return new Promise(r => {
-    chrome.tabs.onUpdated.addListener(function l(t, i) { if (t === id && i.status === 'complete') { chrome.tabs.onUpdated.removeListener(l); r(); } });
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      chrome.tabs.onUpdated.removeListener(l);
+      clearTimeout(timer);
+      r();
+    };
+    const l = (t, i) => { if (t === id && i.status === 'complete') finish(); };
+    chrome.tabs.onUpdated.addListener(l);
+    const timer = timeoutMs ? setTimeout(finish, timeoutMs) : null;
   });
 }
 
@@ -45,6 +57,24 @@ function detachDebugger() {
   if (sharedTab !== null) { chrome.tabs.remove(sharedTab, () => {}); sharedTab = null; }
 }
 
+// attach 类操作同时最多跑 8 条：几十个 worker 一起打进来时，避免几十路
+// attach/detach 同时压 Chrome（第 9 条起排队，不报错）。
+const MAX_CONCURRENT_OPS = 8;
+let activeOps = 0;
+const opQueue = [];
+function acquireOp() {
+  if (activeOps < MAX_CONCURRENT_OPS) { activeOps++; return Promise.resolve(); }
+  return new Promise(r => opQueue.push(r));
+}
+function releaseOp() {
+  const next = opQueue.shift();
+  if (next) next(); else activeOps--;
+}
+async function withOpSlot(fn) {
+  await acquireOp();
+  try { return await fn(); } finally { releaseOp(); }
+}
+
 async function ensureTab(url) {
   if (sharedTab) {
     try {
@@ -52,45 +82,59 @@ async function ensureTab(url) {
       if (url) {
         await ensureAttached(sharedTab);
         await chrome.debugger.sendCommand({ tabId: sharedTab }, 'Page.navigate', { url });
-        await waitTabLoad(sharedTab);
+        await waitTabLoad(sharedTab, 10000);
       }
       return sharedTab;
     } catch (_) { sharedTab = null; }
   }
-  const tab = await chrome.tabs.create({ url: url || 'about:blank', active: false });
-  sharedTab = tab.id;
-  await waitTabLoad(sharedTab);
-  return sharedTab;
+  // 并发命令同时进来时只建一个标签页：记住创建中的 promise，而不是只判 sharedTab
+  if (!tabPromise) {
+    tabPromise = (async () => {
+      const tab = await chrome.tabs.create({ url: url || 'about:blank', active: false });
+      sharedTab = tab.id;
+      await waitTabLoad(sharedTab, 10000);
+      return sharedTab;
+    })().finally(() => { tabPromise = null; });
+  }
+  return tabPromise;
 }
 
 async function cdpCmd(method, params, tabId, url) {
   if (!tabId) tabId = await ensureTab(url);
   if (!tabId) return { ok: false, error: 'no tabId' };
-  try {
-    await ensureAttached(tabId);
-    return { ok: true, data: await chrome.debugger.sendCommand({ tabId }, method, params || {}) };
-  } catch (e) {
-    return { ok: false, error: e.message };
-  }
+  return withOpSlot(async () => {
+    try {
+      await ensureAttached(tabId);
+      return { ok: true, data: await chrome.debugger.sendCommand({ tabId }, method, params || {}) };
+    } catch (e) {
+      return { ok: false, error: e.message };
+    }
+  });
 }
 
 async function handleExec(code, tabId, url) {
+  if (!tabId) tabId = await ensureTab(url);
+  if (!tabId) return { ok: false, error: 'no tabId' };
   const newTabs = [];
-  const onCreated = (tab) => { newTabs.push(tab); };
+  // 只认领本 tab 打开的页面，否则并发 exec 会互相把对方开的页算进 newTabs
+  const onCreated = (tab) => { if (tab.openerTabId === tabId) newTabs.push(tab); };
   chrome.tabs.onCreated.addListener(onCreated);
-  const expression = '(function(){ return ' + code + ' })()';
-  const r = await cdpCmd('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, tabId, url);
-  chrome.tabs.onCreated.removeListener(onCreated);
-  if (!r.ok) return r;
-  if (r.data.exceptionDetails) return { ok: false, error: r.data.exceptionDetails.exception?.description || 'Runtime.evaluate error' };
-  const result = { ok: true, data: r.data.result.value };
-  if (newTabs.length > 0) {
-    await new Promise(r => setTimeout(r, 500));
-    result.newTabs = await Promise.all(newTabs.map(t =>
-      chrome.tabs.get(t.id).then(tab => ({ id: tab.id, url: tab.url, title: tab.title })).catch(() => null)
-    ).filter(Boolean));
+  try {
+    const expression = '(function(){ return ' + code + ' })()';
+    const r = await cdpCmd('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, tabId);
+    if (!r.ok) return r;
+    if (r.data.exceptionDetails) return { ok: false, error: r.data.exceptionDetails.exception?.description || 'Runtime.evaluate error' };
+    const result = { ok: true, data: r.data.result.value };
+    if (newTabs.length > 0) {
+      await new Promise(r => setTimeout(r, 500));
+      result.newTabs = await Promise.all(newTabs.map(t =>
+        chrome.tabs.get(t.id).then(tab => ({ id: tab.id, url: tab.url, title: tab.title })).catch(() => null)
+      ).filter(Boolean));
+    }
+    return result;
+  } finally {
+    chrome.tabs.onCreated.removeListener(onCreated);
   }
-  return result;
 }
 
 function handleTabs() {
@@ -115,56 +159,73 @@ async function attachTarget(targetId) {
   }
 }
 
-// 在指定 targetId 上执行 JS（attach → evaluate → detach），支持并发
-async function execOnTarget(targetId, code) {
-  const expression = '(function(){ return ' + code + ' })()';
-  try {
-    await attachTarget(targetId);
-    const r = await chrome.debugger.sendCommand({ targetId }, 'Runtime.evaluate', {
-      expression, returnByValue: true, awaitPromise: true
-    });
-    await chrome.debugger.detach({ targetId });
-    if (r.exceptionDetails) return { ok: false, error: r.exceptionDetails.exception?.description || 'Runtime.evaluate error' };
-    return { ok: true, data: r.result.value };
-  } catch (e) {
-    // 失败也要 detach：页面在 evaluate 期间导航会被 Chrome 强制 detach（报
-    // "Detached while handling command"），此时若不清理会在浏览器顶部留下
-    // 「正在调试此浏览器」横幅，下次 attach 还要多走一轮 already-attached 恢复。
-    try { await chrome.debugger.detach({ targetId }); } catch (_) {}
-    return { ok: false, error: e.message };
-  }
+// 同一 target 上的 attach→命令→detach 必须排队：chrome.debugger 每个 target
+// 只允许一个会话，并发进来会互相 detach（报 "Detached while handling command"
+// 或 "Another debugger is already attached"）。不同 target 互不影响。
+const targetChains = new Map();
+function withTargetLock(targetId, fn) {
+  const prev = targetChains.get(targetId) || Promise.resolve();
+  const p = prev.then(fn, fn);
+  const tail = p.catch(() => {});
+  targetChains.set(targetId, tail);
+  tail.then(() => { if (targetChains.get(targetId) === tail) targetChains.delete(targetId); });
+  return p;
 }
 
-// 在指定 targetId 上执行 CDP 命令（attach → 命令 → detach），支持并发
+// 在指定 targetId 上执行 JS（attach → evaluate → detach），同 target 串行
+async function execOnTarget(targetId, code) {
+  return withTargetLock(targetId, () => withOpSlot(async () => {
+    const expression = '(function(){ return ' + code + ' })()';
+    try {
+      await attachTarget(targetId);
+      const r = await chrome.debugger.sendCommand({ targetId }, 'Runtime.evaluate', {
+        expression, returnByValue: true, awaitPromise: true
+      });
+      await chrome.debugger.detach({ targetId });
+      if (r.exceptionDetails) return { ok: false, error: r.exceptionDetails.exception?.description || 'Runtime.evaluate error' };
+      return { ok: true, data: r.result.value };
+    } catch (e) {
+      // 失败也要 detach：页面在 evaluate 期间导航会被 Chrome 强制 detach（报
+      // "Detached while handling command"），此时若不清理会在浏览器顶部留下
+      // 「正在调试此浏览器」横幅，下次 attach 还要多走一轮 already-attached 恢复。
+      try { await chrome.debugger.detach({ targetId }); } catch (_) {}
+      return { ok: false, error: e.message };
+    }
+  }));
+}
+
+// 在指定 targetId 上执行 CDP 命令（attach → 命令 → detach），同 target 串行
 async function cdpOnTarget(targetId, method, params) {
-  try {
-    await attachTarget(targetId);
-    const r = await chrome.debugger.sendCommand({ targetId }, method, params || {});
-    await chrome.debugger.detach({ targetId });
-    return { ok: true, data: r };
-  } catch (e) {
-    try { await chrome.debugger.detach({ targetId }); } catch (_) {}
-    return { ok: false, error: e.message };
-  }
+  return withTargetLock(targetId, () => withOpSlot(async () => {
+    try {
+      await attachTarget(targetId);
+      const r = await chrome.debugger.sendCommand({ targetId }, method, params || {});
+      await chrome.debugger.detach({ targetId });
+      return { ok: true, data: r };
+    } catch (e) {
+      try { await chrome.debugger.detach({ targetId }); } catch (_) {}
+      return { ok: false, error: e.message };
+    }
+  }));
 }
 
 async function handleBatch(batch, tabId) {
-  // 并行执行所有命令（每个命令可指定独立 targetId，互不干扰）
-  const results = await Promise.all(batch.commands.map(async (cmd) => {
-    const tid = cmd.targetId || cmd.tabId || tabId;
-    if (cmd.cmd === 'cdp') {
-      const params = JSON.parse(JSON.stringify(cmd.params || {}).replace(/"\$(\d+)\.([^"]+)"/g, (_, i, path) => {
-        let v = results[+i]; for (const k of path.split('.')) v = v?.[k]; return JSON.stringify(v);
-      }));
-      if (tid && typeof tid === 'string' && tid.startsWith('target')) return cdpOnTarget(tid, cmd.method, params);
-      return cdpCmd(cmd.method, params, tid);
-    } else if (cmd.cmd === 'exec') {
-      if (tid && typeof tid === 'string' && tid.startsWith('target')) return execOnTarget(tid, cmd.code || cmd.js);
-      return handleExec(cmd.code || cmd.js, tid);
-    } else {
-      return { ok: false, error: 'unknown cmd: ' + cmd.cmd };
-    }
+  // 顺序执行：$n.path 占位符引用第 n 条命令的结果，必须等前序完成
+  const results = [];
+  const resolve = (params) => JSON.parse(JSON.stringify(params || {}).replace(/"\$(\d+)\.([^"]+)"/g, (_, i, path) => {
+    let v = results[+i]; for (const k of path.split('.')) v = v?.[k]; return JSON.stringify(v);
   }));
+  for (const cmd of batch.commands || []) {
+    const tid = cmd.targetId || cmd.tabId || tabId;
+    const onTarget = typeof tid === 'string';
+    if (cmd.cmd === 'cdp') {
+      results.push(onTarget ? await cdpOnTarget(tid, cmd.method, resolve(cmd.params)) : await cdpCmd(cmd.method, resolve(cmd.params), tid));
+    } else if (cmd.cmd === 'exec') {
+      results.push(onTarget ? await execOnTarget(tid, cmd.code || cmd.js) : await handleExec(cmd.code || cmd.js, tid));
+    } else {
+      results.push({ ok: false, error: 'unknown cmd: ' + cmd.cmd });
+    }
+  }
   return { ok: true, results };
 }
 
@@ -190,57 +251,54 @@ async function handleMessage(data) {
 }
 
 // ---- 等待网络响应 ----
-// Network 域必须显式 enable 后才推送 Network.* 事件。用引用计数 + 串行链
-// 保证并发 wait-response 的 enable/disable 不互相穿插。
-const netState = { tabId: null, count: 0 };
-let netChain = Promise.resolve();
-function netOp(fn) {
-  const p = netChain.then(fn, fn);
-  netChain = p.catch(() => {});
-  return p;
+// Network 域必须显式 enable 后才推送 Network.* 事件。按 tab 记引用计数：
+// 不同 tab 的等待互不阻塞，同一 tab 上多条等待共用一次 enable。
+const netStates = new Map(); // tabId -> { count }
+function netStateFor(tabId) {
+  let s = netStates.get(tabId);
+  if (!s) { s = { count: 0 }; netStates.set(tabId, s); }
+  return s;
 }
 
 // 等待匹配 URL 的请求加载完成，返回该 URL；超时或请求失败时抛错
 async function waitForResponse(tabId, pattern, timeoutMs) {
   await ensureAttached(tabId);
-  return netOp(async () => {
-    if (netState.tabId !== tabId) { netState.tabId = tabId; netState.count = 0; }
-    if (netState.count === 0) await chrome.debugger.sendCommand({ tabId }, 'Network.enable', {});
-    netState.count++;
-    try {
-      return await new Promise((resolve, reject) => {
-        const pending = new Map(); // requestId -> url
-        let settled = false, timer = null;
-        const finish = (err, url) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          chrome.debugger.onEvent.removeListener(listener);
-          if (err) reject(new Error(err)); else resolve(url);
-        };
-        const listener = (src, method, params) => {
-          if (src.tabId !== tabId) return;
-          if (method === 'Network.requestWillBeSent') {
-            if (params.request && String(params.request.url).indexOf(pattern) >= 0) {
-              pending.set(params.requestId, params.request.url);
-            }
-          } else if (method === 'Network.loadingFinished') {
-            if (pending.has(params.requestId)) finish(null, pending.get(params.requestId));
-          } else if (method === 'Network.loadingFailed') {
-            if (pending.has(params.requestId)) finish('请求失败: ' + pending.get(params.requestId));
+  const st = netStateFor(tabId);
+  if (st.count === 0) await chrome.debugger.sendCommand({ tabId }, 'Network.enable', {});
+  st.count++;
+  try {
+    return await new Promise((resolve, reject) => {
+      const pending = new Map(); // requestId -> url
+      let settled = false, timer = null;
+      const finish = (err, url) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        chrome.debugger.onEvent.removeListener(listener);
+        if (err) reject(new Error(err)); else resolve(url);
+      };
+      const listener = (src, method, params) => {
+        if (src.tabId !== tabId) return;
+        if (method === 'Network.requestWillBeSent') {
+          if (params.request && String(params.request.url).indexOf(pattern) >= 0) {
+            pending.set(params.requestId, params.request.url);
           }
-        };
-        timer = setTimeout(() => finish('timeout'), timeoutMs);
-        chrome.debugger.onEvent.addListener(listener);
-      });
-    } finally {
-      netState.count--;
-      if (netState.count === 0) {
-        netState.tabId = null;
-        try { await chrome.debugger.sendCommand({ tabId }, 'Network.disable', {}); } catch (_) {}
-      }
+        } else if (method === 'Network.loadingFinished') {
+          if (pending.has(params.requestId)) finish(null, pending.get(params.requestId));
+        } else if (method === 'Network.loadingFailed') {
+          if (pending.has(params.requestId)) finish('请求失败: ' + pending.get(params.requestId));
+        }
+      };
+      timer = setTimeout(() => finish('timeout'), timeoutMs);
+      chrome.debugger.onEvent.addListener(listener);
+    });
+  } finally {
+    st.count--;
+    if (st.count === 0) {
+      netStates.delete(tabId);
+      try { await chrome.debugger.sendCommand({ tabId }, 'Network.disable', {}); } catch (_) {}
     }
-  });
+  }
 }
 
 // ---- 扩展上下文命令（可调用 chrome.debugger / chrome.tabs 等扩展 API）----
@@ -261,7 +319,7 @@ async function handleExt(c) {
       const url = c.url || 'about:blank';
       const tab = await chrome.tabs.create({ url, active: false });
       // 等待加载完成，带 3s 兜底（监听器可能错过 already-complete 的 tab）
-      await Promise.race([waitTabLoad(tab.id), new Promise(r => setTimeout(r, 3000))]);
+      await waitTabLoad(tab.id, 3000);
       // 轮询等 target 出现在 getTargets 里（tab 刚创建时可能尚未注册）
       let tid = null;
       for (let i = 0; i < 10 && !tid; i++) {
@@ -273,46 +331,72 @@ async function handleExt(c) {
     } catch (e) { return { ok: false, error: e.message }; }
   }
 
-  // 按 targetId 或 tabId 精确关闭标签页（不再删"当前活动 tab"，避免并发下关错）
+  // 按 targetId / tabId / 当前活动标签页精确关闭
   if (action === 'closeTab') {
     try {
       let tabId = c.tabId;
+      if (tabId == null && c.active) {
+        const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (active) tabId = active.id;
+      }
       if (tabId == null && c.targetId) {
         const targets = await chrome.debugger.getTargets();
         const t = targets.find(x => x.id === c.targetId);
         if (t) tabId = t.tabId;
       }
-      if (tabId != null) await chrome.tabs.remove(tabId);
-      return { ok: true, data: 'closed' };
+      if (tabId == null) return { ok: false, error: '未找到可关闭的标签页' };
+      await chrome.tabs.remove(tabId);
+      return { ok: true, data: { tabId } };
     } catch (e) { return { ok: false, error: e.message }; }
   }
 
-  // 在指定 targetId 上执行 JS（attach → evaluate → detach）
+  // 按索引切换标签页（chrome.tabs.query 顺序，从 0 开始）
+  if (action === 'switchTab') {
+    try {
+      const tabs = await chrome.tabs.query({});
+      const tab = tabs[c.index | 0];
+      if (!tab) return { ok: false, error: '标签页索引越界: ' + c.index };
+      await chrome.tabs.update(tab.id, { active: true });
+      return { ok: true, data: { tabId: tab.id, url: tab.url } };
+    } catch (e) { return { ok: false, error: e.message }; }
+  }
+
+  // 在指定 targetId 上执行 JS（attach → evaluate → detach），与 execOnTarget 同一把 target 锁
   if (action === 'evalOnTarget') {
     const targetId = c.targetId;
     const expression = c.expression;
-    try {
-      await attachTarget(targetId);
-      const r = await chrome.debugger.sendCommand({ targetId }, 'Runtime.evaluate', {
-        expression, returnByValue: true, awaitPromise: true
-      });
-      await chrome.debugger.detach({ targetId });
-      if (r.exceptionDetails) return { ok: false, error: r.exceptionDetails.exception?.description || 'evaluate error' };
-      return { ok: true, data: r.result.value };
-    } catch (e) { return { ok: false, error: e.message }; }
+    return withTargetLock(targetId, () => withOpSlot(async () => {
+      try {
+        await attachTarget(targetId);
+        const r = await chrome.debugger.sendCommand({ targetId }, 'Runtime.evaluate', {
+          expression, returnByValue: true, awaitPromise: true
+        });
+        await chrome.debugger.detach({ targetId });
+        if (r.exceptionDetails) return { ok: false, error: r.exceptionDetails.exception?.description || 'evaluate error' };
+        return { ok: true, data: r.result.value };
+      } catch (e) {
+        try { await chrome.debugger.detach({ targetId }); } catch (_) {}
+        return { ok: false, error: e.message };
+      }
+    }));
   }
 
-  // 在指定 targetId 上执行 CDP 命令
+  // 在指定 targetId 上执行 CDP 命令，与 cdpOnTarget 同一把 target 锁
   if (action === 'cdpOnTarget') {
     const targetId = c.targetId;
     const method = c.method;
     const params = c.params || {};
-    try {
-      await attachTarget(targetId);
-      const r = await chrome.debugger.sendCommand({ targetId }, method, params);
-      await chrome.debugger.detach({ targetId });
-      return { ok: true, data: r };
-    } catch (e) { return { ok: false, error: e.message }; }
+    return withTargetLock(targetId, () => withOpSlot(async () => {
+      try {
+        await attachTarget(targetId);
+        const r = await chrome.debugger.sendCommand({ targetId }, method, params);
+        await chrome.debugger.detach({ targetId });
+        return { ok: true, data: r };
+      } catch (e) {
+        try { await chrome.debugger.detach({ targetId }); } catch (_) {}
+        return { ok: false, error: e.message };
+      }
+    }));
   }
 
   // 等待匹配 URL 的网络请求加载完成（attach → Network.enable → 监听 → 完成/超时）
@@ -340,29 +424,50 @@ function wsSend(data) {
 }
 
 function probeAndConnect() {
-  if (isConnected()) return;
+  if (isConnected() || connecting) return;
+  connecting = true;
+  const scheduleProbe = () => chrome.alarms.create('cdp-probe', { delayInMinutes: PROBE_MS / 60000 });
   fetch('http://127.0.0.1:18765', { method: 'HEAD', signal: AbortSignal.timeout(2000) })
     .then(() => {
-      try { ws = new WebSocket(WS_URL); } catch (e) { ws = null; chrome.alarms.create('cdp-probe', { delayInMinutes: PROBE_MS / 60000 }); return; }
-      ws.onopen = async () => {
+      let sock;
+      try { sock = new WebSocket(WS_URL); } catch (e) { connecting = false; scheduleProbe(); return; }
+      ws = sock;
+      sock.onopen = async () => {
+        connecting = false;
         updateBadge();
         chrome.alarms.create('cdp-keepalive', { delayInMinutes: KEEPALIVE_MIN });
         const tabs = await chrome.tabs.query({});
         wsSend(JSON.stringify({ type: 'ext_ready', tabs: tabs.filter(isScriptable).map(t => ({ id: t.id, url: t.url, title: t.title })) }));
       };
-      ws.onmessage = async (e) => {
+      // 回调只处理当前连接：旧 socket 晚到的 close 不能把新连接置空，
+      // 否则 isConnected 变 false、后续命令全部落空，还顺手删掉 sharedTab。
+      sock.onmessage = async (e) => {
+        if (ws !== sock) return;
+        let d;
         try {
-          const d = JSON.parse(e.data);
+          d = JSON.parse(e.data);
           if (d.type === 'ping') { wsSend(JSON.stringify({ type: 'pong' })); return; }
           if (d.id !== undefined && d.code !== undefined) {
             const r = await handleMessage(d);
             wsSend(JSON.stringify({ type: r.ok ? 'result' : 'error', id: d.id, result: r, error: r.error }));
           }
-        } catch (_) {}
+        } catch (err) {
+          // 处理过程异常也要回包，否则调用方只能干等超时
+          if (d && d.id !== undefined) {
+            wsSend(JSON.stringify({ type: 'error', id: d.id, error: String((err && err.message) || err) }));
+          }
+        }
       };
-      ws.onclose = () => { updateBadge(); ws = null; detachDebugger(); chrome.alarms.create('cdp-probe', { delayInMinutes: PROBE_MS / 60000 }); };
+      sock.onclose = () => {
+        if (ws !== sock) return;
+        ws = null;
+        connecting = false;
+        updateBadge();
+        detachDebugger();
+        scheduleProbe();
+      };
     })
-    .catch(() => chrome.alarms.create('cdp-probe', { delayInMinutes: PROBE_MS / 60000 }));
+    .catch(() => { connecting = false; scheduleProbe(); });
 }
 
 chrome.alarms.onAlarm.addListener(a => {

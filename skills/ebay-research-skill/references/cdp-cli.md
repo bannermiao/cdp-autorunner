@@ -23,7 +23,7 @@ cdp-server browser [子命令] [参数...]
 | `stop` | 先请求 `http://127.0.0.1:18765/shutdown` 优雅关闭，再 SIGTERM pid 文件里的进程 |
 | `restart` | stop + start |
 | `daemon` | 内部命令，前台跑 WS 服务端（沙箱环境需要长驻时手动用） |
-| `version` | `cdp-server v1.4.3` |
+| `version` | `cdp-server v1.5.0` |
 
 PID 文件在二进制同目录的 `.cdp-server.pid`。pid 文件丢了 `stop` 就杀不掉还在跑的进程，需手动结束。
 
@@ -37,13 +37,13 @@ browser reload              → RELOAD: ok
 browser scroll <px>         → SCROLL: 500        # 正数向下
 ```
 
-`goto` 会自动检测导航是否成功，失败回退 JS 导航。
+`goto` 等页面加载完成（`readyState=complete` 且已切到目标 URL）后返回标题，正常 1s 左右；页面无标题时返回空标题，不算失败。导航失败或扩展未连接时退出码 1。
 
 ## 标签页与并发
 
 ```
 browser new-tab [url]                 → NEW-TAB: <targetId>
-browser close-tab [targetId]          → CLOSE-TAB: <targetId>   # 不给参数关当前活动页
+browser close-tab [targetId]          → CLOSE-TAB: <targetId>   # 不给参数关当前活动页（需扩展 2.4.1+）
 browser switch-tab <n>                → SWITCH-TAB: ok          # 从 0 开始
 browser goto-target <tid> <url>       → TITLE: ...
 browser eval-target <tid> <js> [文件]
@@ -51,14 +51,17 @@ browser waitfor-target <tid> <sel> [ms]
 ```
 
 `new-tab` 返回的 `targetId` 可以给三个 `*-target` 命令复用，一个 target 一条链：`attach(targetId) → 操作 → detach`，多个 Worker 因此能并行。
-注意扩展端 attach 存在单例竞争：并发建 tab 时先建的 target 可能挂起后续命令，所以要错峰建、建完先 `eval-target <tid> "1+1"` 预热验证。
+同一 target 上的命令按到达顺序排队（每个 target 同一时刻只挂一个调试会话），同时进行的 attach 类操作上限 8 条，超出的排队等待、不会报错。
 
 ## 执行 JS
 
 ```
 browser eval <js> [输出文件]      # 表达式结果直接打印；结果写文件时给第二个参数
 browser exec <文件路径>            # 从文件读 JS，绕开 shell 转义
+browser batch <步骤文件>           # 一条连接顺序跑多条命令，逐条输出 JSON 行
 ```
+
+`batch` 的步骤文件是 `[{"cmd":"eval","args":["document.title"]}, ...]`，支持除 `frame`/`batch` 以外的所有命令；任一条失败即中止、退出码 1。批量取数时用它替代逐条起进程。
 
 约束：
 - 提交给 `eval` 的代码写成**单行 IIFE** `(function(){...})()`，别带多行缩进和 `//` 注释（`join('')` 会把注释后面的代码吃掉）
@@ -89,6 +92,8 @@ browser select <sel> <值>  → SELECT: #sort = price
 ```
 
 `hover/select/frame` 等其余命令在通用 skill 的参考文档里，本调研流程没用到。
+
+元素不存在或命令失败时直接 `ERROR: 元素未找到: <选择器>` 并以退出码 1 结束，不会假装成功。
 
 ## 等待
 
@@ -122,6 +127,7 @@ browser screenshot [文件]     → FILE: /abs/path/screenshot-<时间戳>.png
 | 10s | `click` · `fill` · `text` · `html` · `attr` · `count` |
 | 5s | `scroll` · `hover` |
 | `timeoutMs+2s` | `waitfor` · `waitfor-target`（默认 12s） |
+| 每条各自算 | `batch`（整体无上限） |
 
 **看到 `ERROR: 命令超时 (Xs)` 的第一反应是探扩展在不在线，不是加大等待。**
 旧版本（≤ v1.3.0 CLI / ≤ 2.3.0 扩展）在扩展未连接时会静默挂满整个超时才报超时——实测 `start` 后立刻 `eval "1+1"` 耗时 30449ms。v1.3.1 起修好了，但排查顺序仍然应该是：

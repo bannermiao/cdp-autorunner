@@ -35,7 +35,17 @@ type browserCmdDef struct {
 	run     func(args []string) (interface{}, error)
 }
 
+// browserHandler 供 batch 复用命令实现，同时保留参数个数约束
+type browserHandler struct {
+	run     func(args []string) (interface{}, error)
+	argsMin int
+	argsMax int
+}
+
+var browserHandlers = map[string]browserHandler{}
+
 func def(cmd browserCmdDef) {
+	browserHandlers[strings.Fields(cmd.use)[0]] = browserHandler{cmd.run, cmd.argsMin, cmd.argsMax}
 	c := &cobra.Command{
 		Use:   cmd.use,
 		Short: cmd.short,
@@ -70,23 +80,16 @@ func registerAllBrowserCommands() {
 		argsMin: 1, argsMax: 1,
 		run: func(args []string) (interface{}, error) {
 			url := args[0]
-			ws.SendCDP("Page.enable", nil)
-			ws.SendCDP("Page.navigate", map[string]interface{}{"url": url})
-			// 轮询页面标题，最多等 10 秒（比固定 1.5s 更可靠）
-			titleStr := ""
-			for i := 0; i < 20; i++ {
-				time.Sleep(500 * time.Millisecond)
-				t, err := ws.SendEval("document.title", 5*time.Second)
-				if err != nil {
-					continue
-				}
-				s := fmt.Sprint(t)
-				if s != "" && !strings.Contains(s, "Electronics, Cars") {
-					titleStr = s
-					break
-				}
+			if _, err := ws.SendCDP("Page.enable", nil); err != nil {
+				return nil, err
 			}
-			return "TITLE: " + titleStr, nil
+			if _, err := ws.SendCDP("Page.navigate", map[string]interface{}{"url": url}); err != nil {
+				return nil, err
+			}
+			eval := func(code string, timeout time.Duration) (interface{}, error) {
+				return ws.SendEval(code, timeout)
+			}
+			return "TITLE: " + waitTitle(url, eval), nil
 		},
 	})
 
@@ -160,7 +163,13 @@ func registerAllBrowserCommands() {
 		use: "click <选择器>", short: "点击元素",
 		argsMin: 1, argsMax: 1,
 		run: func(args []string) (interface{}, error) {
-			ws.SendEval(fmt.Sprintf("document.querySelector('%s')?.click()", escapeJSStr(args[0])), 10*time.Second)
+			r, err := ws.SendEval(fmt.Sprintf("(function(){var e=document.querySelector('%s');if(!e)return 'NOT_FOUND';e.click();return 'OK'})()", escapeJSStr(args[0])), 10*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			if fmt.Sprint(r) == "NOT_FOUND" {
+				return nil, fmt.Errorf("元素未找到: %s", args[0])
+			}
 			return "CLICK: " + args[0], nil
 		},
 	})
@@ -172,9 +181,17 @@ func registerAllBrowserCommands() {
 			sel := escapeJSStr(args[0])
 			text := args[1]
 			// 先 focus 元素，清空原有内容
-			ws.SendEval(fmt.Sprintf(`(function(){const e=document.querySelector('%s');if(!e)return;e.focus();e.select();})()`, sel), 5*time.Second)
+			r, err := ws.SendEval(fmt.Sprintf(`(function(){const e=document.querySelector('%s');if(!e)return 'NOT_FOUND';e.focus();if(e.select)e.select();return 'OK'})()`, sel), 5*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			if fmt.Sprint(r) == "NOT_FOUND" {
+				return nil, fmt.Errorf("元素未找到: %s", args[0])
+			}
 			// 用 CDP Input.insertText 插入真实文本（触发原生 input 事件）
-			ws.SendCDP("Input.insertText", map[string]interface{}{"text": text}, 10*time.Second)
+			if _, err := ws.SendCDP("Input.insertText", map[string]interface{}{"text": text}, 10*time.Second); err != nil {
+				return nil, err
+			}
 			return "FILL: " + args[0] + " = " + args[1], nil
 		},
 	})
@@ -216,7 +233,9 @@ func registerAllBrowserCommands() {
 		use: "scroll <像素>", short: "滚动页面",
 		argsMin: 1, argsMax: 1,
 		run: func(args []string) (interface{}, error) {
-			ws.SendEval(fmt.Sprintf("window.scrollBy(0, %s)", args[0]), 5*time.Second)
+			if _, err := ws.SendEval(fmt.Sprintf("window.scrollBy(0, %s)", args[0]), 5*time.Second); err != nil {
+				return nil, err
+			}
 			return "SCROLL: " + args[0], nil
 		},
 	})
@@ -225,7 +244,9 @@ func registerAllBrowserCommands() {
 		use: "reload", short: "刷新页面",
 		argsMin: 0, argsMax: 0,
 		run: func(args []string) (interface{}, error) {
-			ws.SendCDP("Page.reload", nil)
+			if _, err := ws.SendCDP("Page.reload", nil); err != nil {
+				return nil, err
+			}
 			time.Sleep(1500 * time.Millisecond)
 			return "RELOAD: ok", nil
 		},
@@ -301,8 +322,14 @@ func registerAllBrowserCommands() {
 		argsMin: 1, argsMax: 1,
 		run: func(args []string) (interface{}, error) {
 			sel := escapeJSStr(args[0])
-			code := fmt.Sprintf(`(function(){const e=document.querySelector('%s');if(!e)return;const rect=e.getBoundingClientRect();['mouseenter','mouseover','mousemove'].forEach(t=>e.dispatchEvent(new MouseEvent(t,{bubbles:true,clientX:rect.x+rect.width/2,clientY:rect.y+rect.height/2})));})()`, sel)
-			ws.SendEval(code, 10*time.Second)
+			code := fmt.Sprintf(`(function(){const e=document.querySelector('%s');if(!e)return 'NOT_FOUND';const rect=e.getBoundingClientRect();['mouseenter','mouseover','mousemove'].forEach(t=>e.dispatchEvent(new MouseEvent(t,{bubbles:true,clientX:rect.x+rect.width/2,clientY:rect.y+rect.height/2})));return 'OK'})()`, sel)
+			r, err := ws.SendEval(code, 10*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			if fmt.Sprint(r) == "NOT_FOUND" {
+				return nil, fmt.Errorf("元素未找到: %s", args[0])
+			}
 			return "HOVER: " + args[0], nil
 		},
 	})
@@ -313,8 +340,14 @@ func registerAllBrowserCommands() {
 		run: func(args []string) (interface{}, error) {
 			sel := escapeJSStr(args[0])
 			val := escapeJSStr(args[1])
-			code := fmt.Sprintf(`(function(){const e=document.querySelector('%s');if(!e)return;e.value='%s';e.dispatchEvent(new Event('change',{bubbles:true}));})()`, sel, val)
-			ws.SendEval(code, 10*time.Second)
+			code := fmt.Sprintf(`(function(){const e=document.querySelector('%s');if(!e)return 'NOT_FOUND';e.value='%s';e.dispatchEvent(new Event('change',{bubbles:true}));return 'OK'})()`, sel, val)
+			r, err := ws.SendEval(code, 10*time.Second)
+			if err != nil {
+				return nil, err
+			}
+			if fmt.Sprint(r) == "NOT_FOUND" {
+				return nil, fmt.Errorf("元素未找到: %s", args[0])
+			}
 			return "SELECT: " + args[0] + " = " + args[1], nil
 		},
 	})
@@ -332,24 +365,30 @@ func registerAllBrowserCommands() {
 				"key":                   key,
 				"code":                  codeName,
 			}
-			ws.SendCDP("Input.dispatchKeyEvent", p, 5*time.Second)
+			if _, err := ws.SendCDP("Input.dispatchKeyEvent", p, 5*time.Second); err != nil {
+				return nil, err
+			}
 
 			// 文本类按键发送 char 事件
 			if text, ok := keyCharMap[key]; ok {
-				ws.SendCDP("Input.dispatchKeyEvent", map[string]interface{}{
+				if _, err := ws.SendCDP("Input.dispatchKeyEvent", map[string]interface{}{
 					"type": "char",
 					"text": text,
 					"key":  key,
 					"code": codeName,
-				}, 5*time.Second)
+				}, 5*time.Second); err != nil {
+					return nil, err
+				}
 			}
 
-			ws.SendCDP("Input.dispatchKeyEvent", map[string]interface{}{
+			if _, err := ws.SendCDP("Input.dispatchKeyEvent", map[string]interface{}{
 				"type":                  "keyUp",
 				"windowsVirtualKeyCode": vk,
 				"key":                   key,
 				"code":                  codeName,
-			}, 5*time.Second)
+			}, 5*time.Second); err != nil {
+				return nil, err
+			}
 			return "KEY: " + args[0], nil
 		},
 	})
@@ -390,24 +429,13 @@ func registerAllBrowserCommands() {
 			if err != nil {
 				return nil, err
 			}
-			// 轮询页面标题，最多等 10 秒
-			titleStr := ""
-			for i := 0; i < 20; i++ {
-				time.Sleep(500 * time.Millisecond)
-				t, err := ws.SendExt("evalOnTarget", map[string]interface{}{
+			eval := func(code string, timeout time.Duration) (interface{}, error) {
+				return ws.SendExt("evalOnTarget", map[string]interface{}{
 					"targetId":   targetID,
-					"expression": "document.title",
-				}, 5*time.Second)
-				if err != nil {
-					continue
-				}
-				s := fmt.Sprint(t)
-				if s != "" && !strings.Contains(s, "Electronics, Cars") {
-					titleStr = s
-					break
-				}
+					"expression": code,
+				}, timeout)
 			}
-			return "TITLE: " + titleStr, nil
+			return "TITLE: " + waitTitle(url, eval), nil
 		},
 	})
 
@@ -460,13 +488,15 @@ func registerAllBrowserCommands() {
 		use: "switch-tab <索引>", short: "切换标签页（从 0 开始）",
 		argsMin: 1, argsMax: 1,
 		run: func(args []string) (interface{}, error) {
-			idx, _ := strconv.Atoi(args[0])
-			code := fmt.Sprintf(`(async()=>{const tabs=await chrome.tabs.query({});if(tabs[%d])await chrome.tabs.update(tabs[%d].id,{active:true});return 'ok'})()`, idx, idx)
-			result, err := ws.SendEval(code, 10*time.Second)
+			idx, err := strconv.Atoi(args[0])
 			if err != nil {
+				return nil, fmt.Errorf("标签页索引无效: %s", args[0])
+			}
+			// chrome.tabs 只在扩展上下文可用，页面内 eval 拿不到
+			if _, err := ws.SendExt("switchTab", map[string]interface{}{"index": idx}, 15*time.Second); err != nil {
 				return nil, err
 			}
-			return "SWITCH-TAB: " + fmt.Sprint(result), nil
+			return "SWITCH-TAB: ok", nil
 		},
 	})
 
@@ -483,7 +513,9 @@ func registerAllBrowserCommands() {
 				return "CLOSE-TAB: " + args[0], nil
 			}
 			// 兼容旧行为：关闭当前活动标签页
-			ws.SendEval("(async()=>{const tab=await chrome.tabs.query({active:true,currentWindow:true});if(tab[0])await chrome.tabs.remove(tab[0].id);return 'ok'})()", 10*time.Second)
+			if _, err := ws.SendExt("closeTab", map[string]interface{}{"active": true}, 15*time.Second); err != nil {
+				return nil, err
+			}
 			return "CLOSE-TAB: ok", nil
 		},
 	})
@@ -515,6 +547,66 @@ func registerAllBrowserCommands() {
 
 	// ---- frame 子命令 ----
 	registerFrameCommands()
+
+	def(browserCmdDef{
+		use: "batch <文件>", short: "批量执行命令（单连接，逐条输出 JSON 行）",
+		argsMin: 1, argsMax: 1,
+		run: runBatch,
+	})
+}
+
+// batchStep 批处理文件里的一行：{"cmd":"eval","args":["1+1"]}
+type batchStep struct {
+	Cmd  string   `json:"cmd"`
+	Args []string `json:"args"`
+}
+
+// runBatch 在一次进程、一条 WS 连接上顺序执行多条命令。
+// 每条命令输出一行 JSON，任一条失败即中止并以非 0 退出。
+func runBatch(args []string) (interface{}, error) {
+	path := resolvePath(args[0])
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("读取批处理文件失败: %w", err)
+	}
+	var steps []batchStep
+	if err := json.Unmarshal(raw, &steps); err != nil {
+		return nil, fmt.Errorf("批处理文件格式错误（应为 [{\"cmd\":...,\"args\":[...]}]）: %w", err)
+	}
+	if len(steps) == 0 {
+		return nil, fmt.Errorf("批处理文件里没有命令")
+	}
+
+	client, err := ws.Dial()
+	if err != nil {
+		return nil, err
+	}
+	defer client.Close()
+	ws.UseClient(client)
+	defer ws.UseClient(nil)
+
+	for i, step := range steps {
+		h, ok := browserHandlers[step.Cmd]
+		if !ok || step.Cmd == "batch" {
+			return nil, fmt.Errorf("第 %d 条: 不支持的命令 %q", i+1, step.Cmd)
+		}
+		if len(step.Args) < h.argsMin || len(step.Args) > h.argsMax {
+			return nil, fmt.Errorf("第 %d 条 %s: 参数个数应为 %d~%d，实际 %d 个", i+1, step.Cmd, h.argsMin, h.argsMax, len(step.Args))
+		}
+		res, runErr := h.run(step.Args)
+		line := map[string]interface{}{"index": i, "cmd": step.Cmd, "ok": runErr == nil}
+		if runErr != nil {
+			line["error"] = runErr.Error()
+		} else {
+			line["output"] = res
+		}
+		out, _ := json.Marshal(line)
+		fmt.Println(string(out))
+		if runErr != nil {
+			return nil, fmt.Errorf("第 %d 条 %s 失败: %w", i+1, step.Cmd, runErr)
+		}
+	}
+	return nil, nil
 }
 
 func registerFrameCommands() {
@@ -526,13 +618,7 @@ func registerFrameCommands() {
 	}
 
 	// 从 URL 中提取 host+path 用于匹配（忽略 query/hash 差异）
-	urlHostPath := func(rawURL string) string {
-		u, err := url.Parse(rawURL)
-		if err != nil || u.Host == "" {
-			return rawURL
-		}
-		return u.Host + u.Path
-	}
+	urlHostPath := hostPath
 
 	// 内部辅助：获取 iframe 的 src → 滚动触发加载 → 找到 OOPIF targetId
 	resolveTargetId := func(iframeSel string) (string, error) {
@@ -630,19 +716,13 @@ func registerFrameCommands() {
 
 			// 判断是同域还是跨域
 			isSameOrigin := strings.HasPrefix(targetId, "SAME_ORIGIN:")
-			var iframeDocPrefix string
-			if isSameOrigin {
-				// 同域：用 contentDocument 访问
-				iframeDocPrefix = fmt.Sprintf("document.querySelector('%s').contentDocument.", escapeJSStr(iframeSel))
-			}
 
 			// 执行 frame 内 JS，统一封装
 			// 同域用 SendEval（父页面上下文），跨域用 SendExt（OOPIF 上下文）
 			frameEval := func(expression string, timeout time.Duration) (interface{}, error) {
 				if isSameOrigin {
-					// 替换 expression 中的 "document." 为 contentDocument 前缀
-					// 例如: document.querySelector('.a') → contentDocument.querySelector('.a')
-					wrapped := strings.Replace(expression, "document.", iframeDocPrefix, 1)
+					// 参数遮蔽 document：表达式里所有 document. 都指向 iframe 文档
+					wrapped := fmt.Sprintf("(function(document){return (%s)})(document.querySelector('%s').contentDocument)", expression, escapeJSStr(iframeSel))
 					return ws.SendEval(wrapped, timeout)
 				}
 				return ws.SendExt("evalOnTarget", map[string]interface{}{
@@ -775,6 +855,42 @@ func registerFrameCommands() {
 }
 
 // ---- 辅助函数 ----
+
+// hostPath 取 URL 的 host+path，用于判断是否已切到目标页面（忽略 query/hash 差异）
+func hostPath(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" {
+		return rawURL
+	}
+	return u.Host + strings.TrimSuffix(u.Path, "/")
+}
+
+// waitTitle 等导航真正完成后再取标题：轮询到 readyState=complete 且
+// href 已变化（或目标就是当前页）才取 title。无标题页面不会空等满 10 秒。
+func waitTitle(targetURL string, eval func(string, time.Duration) (interface{}, error)) string {
+	oldHref := ""
+	if v, err := eval("location.href", 5*time.Second); err == nil {
+		oldHref = fmt.Sprint(v)
+	}
+	for i := 0; i < 20; i++ {
+		time.Sleep(500 * time.Millisecond)
+		state, err := eval("document.readyState", 5*time.Second)
+		if err != nil || fmt.Sprint(state) != "complete" {
+			continue
+		}
+		href, err := eval("location.href", 5*time.Second)
+		if err != nil {
+			continue
+		}
+		if now := fmt.Sprint(href); now == oldHref && hostPath(now) != hostPath(targetURL) {
+			continue
+		}
+		if t, err := eval("document.title", 5*time.Second); err == nil {
+			return fmt.Sprint(t)
+		}
+	}
+	return ""
+}
 
 // keyCodeVK 返回按键的 Windows 虚拟键码
 func keyCodeVK(key string) int {

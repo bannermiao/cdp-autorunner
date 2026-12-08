@@ -38,21 +38,61 @@ func (c *clientConn) writeJSON(v interface{}) error {
 
 // daemonLog 崩溃与异常落盘。`start` 用 DETACHED_PROCESS 起进程，stdout 无人接管，
 // 崩溃信息会直接丢失 —— 之前只能看到「daemon 突然没了」，看不到原因。
+func daemonLogPath() string {
+	if exe, err := os.Executable(); err == nil {
+		return filepath.Join(filepath.Dir(exe), "cdp-daemon.log")
+	}
+	return "cdp-daemon.log"
+}
+
 func daemonLog(format string, a ...interface{}) {
 	line := fmt.Sprintf("[%s] %s\n", time.Now().Format("2006-01-02 15:04:05"), fmt.Sprintf(format, a...))
 	os.Stderr.WriteString(line)
-	name := "cdp-daemon.log"
-	if exe, err := os.Executable(); err == nil {
-		name = filepath.Join(filepath.Dir(exe), "cdp-daemon.log")
+	logMu.Lock()
+	defer logMu.Unlock()
+	if logBytes >= maxLogBytes {
+		rotateLogLocked()
+		logBytes = 0
 	}
-	if f, err := os.OpenFile(name, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644); err == nil {
+	if f, err := os.OpenFile(daemonLogPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644); err == nil {
 		f.WriteString(line)
 		f.Close()
+	}
+	logBytes += int64(len(line))
+}
+
+// 日志超过 5MB 轮转到 .old；长跑的 daemon 也能保持有界
+const maxLogBytes = 5 << 20
+
+var (
+	logMu    sync.Mutex
+	logBytes int64
+)
+
+func rotateLogLocked() {
+	p := daemonLogPath()
+	fi, err := os.Stat(p)
+	if err != nil || fi.Size() <= maxLogBytes {
+		return
+	}
+	os.Remove(p + ".old")
+	os.Rename(p, p+".old")
+}
+
+func rotateLog() {
+	logMu.Lock()
+	defer logMu.Unlock()
+	rotateLogLocked()
+	if fi, err := os.Stat(daemonLogPath()); err == nil {
+		logBytes = fi.Size()
+	} else {
+		logBytes = 0
 	}
 }
 
 // RunDaemon 启动 WS 中继服务
 func RunDaemon(port int) {
+	rotateLog()
 	// extSocket 与 clients 都只由 clientsMu 保护。
 	// 修复点 1：原版两者都是裸变量，每个 WS 连接跑独立 goroutine，并发 5 时
 	// 同时写 map → Go runtime `fatal error: concurrent map writes`，进程立即退出。
@@ -60,6 +100,7 @@ func RunDaemon(port int) {
 		clientsMu sync.Mutex
 		extSocket *clientConn
 		clients   = make(map[string]*clientConn)
+		connIDs   = make(map[*clientConn]map[string]struct{})
 	)
 
 	getExt := func() *clientConn {
@@ -67,10 +108,17 @@ func RunDaemon(port int) {
 		defer clientsMu.Unlock()
 		return extSocket
 	}
+	// setExt 接管扩展连接：扩展只保留一条，新连接上来就关掉旧的，
+	// 否则旧连接的回包会被当成客户端请求转发给新扩展。
 	setExt := func(c *clientConn) {
 		clientsMu.Lock()
-		defer clientsMu.Unlock()
+		prev := extSocket
 		extSocket = c
+		clientsMu.Unlock()
+		if prev != nil && prev != c {
+			daemonLog("ext takeover: closing previous connection")
+			prev.conn.Close()
+		}
 	}
 	clearExtIf := func(c *clientConn) {
 		clientsMu.Lock()
@@ -83,20 +131,28 @@ func RunDaemon(port int) {
 		clientsMu.Lock()
 		defer clientsMu.Unlock()
 		clients[id] = c
+		set, ok := connIDs[c]
+		if !ok {
+			set = make(map[string]struct{})
+			connIDs[c] = set
+		}
+		set[id] = struct{}{}
 	}
 	lookupClient := func(id string) *clientConn {
 		clientsMu.Lock()
 		defer clientsMu.Unlock()
 		return clients[id]
 	}
+	// 按连接记录的 id 清理，不再全表扫描
 	unregisterClient := func(c *clientConn) {
 		clientsMu.Lock()
 		defer clientsMu.Unlock()
-		for id, cc := range clients {
-			if cc == c {
+		for id := range connIDs[c] {
+			if clients[id] == c {
 				delete(clients, id)
 			}
 		}
+		delete(connIDs, c)
 	}
 	countClients := func() int {
 		clientsMu.Lock()
